@@ -13,7 +13,7 @@ import re
 import time
 from collections.abc import MutableSet
 from multiprocessing.dummy import current_process
-from typing import Final, Never, final
+from typing import Final, Literal, Never, TypedDict, final
 
 from bs4 import BeautifulSoup
 
@@ -56,6 +56,105 @@ MAX_SEARCH_DEPTH = MAX_SEARCH_DEPTH_PAGES * ITEMS_PER_PAGE  # set by site devs
 
 ITEM_INFO_FIELDS = {'file_url': 'ext', 'post_id': 'id', 'created_at': 'date'}
 TAG_BLACKLISTED_ALWAYS = 'en_always_blacklisted'
+
+
+class PostENFilesMeta(TypedDict):
+    md5: str
+    ext: str
+    size: int
+    duration: float | None
+    has_sample: bool
+
+
+class PostENFilesCommon(TypedDict):
+    width: int
+    height: int
+
+
+class PostENFilesCommonPreview(PostENFilesCommon):
+    jpg: str
+    webp: str
+
+
+class PostENFilesOriginal(PostENFilesCommon):
+    url: str
+
+
+class PostENFilesPreview(PostENFilesCommonPreview):
+    pass
+
+
+class PostENFilesSample(PostENFilesCommonPreview):
+    pass
+
+
+class PostENFilesFile(PostENFilesOriginal, PostENFilesPreview, PostENFilesSample):
+    pass
+
+
+class PostENFiles(TypedDict):
+    meta: PostENFilesMeta
+    original: PostENFilesFile
+    preview: PostENFilesFile
+    sample: PostENFilesFile
+
+
+class PostENStatsScore(TypedDict):
+    up: int
+    down: int
+    total: int
+
+
+class PostENStats(TypedDict):
+    score: PostENStatsScore
+    fav_count: int
+    is_favorited: bool
+    vote: int
+    comment_count: int
+    hotness: float
+
+
+class PostENFlags(TypedDict):
+    pending: bool
+    flagged: bool
+    note_locked: bool
+    status_locked: bool
+    rating_locked: bool
+    deleted: bool
+
+
+class PostENHas(TypedDict):
+    parent: bool
+    children: bool
+    active_children: bool
+    notes: bool
+    sample: bool
+
+
+class PostENRelationships(TypedDict):
+    parent_id: int | None
+    children: list[int]
+
+
+class PostEN(TypedDict):
+    id: int
+    created_at: str
+    updated_at: str
+    change_seq: int
+    files: PostENFiles
+    uploader_id: int
+    uploader_name: str
+    approver_id: int | None
+    stats: PostENStats
+    flags: PostENFlags
+    has: PostENHas
+    relationships: PostENRelationships
+    pools: list
+    rating: Literal['q', 'e', 's']
+    locked_tags: list
+    sources: list[str]
+    description: str
+    tags: list[str]
 
 
 @final
@@ -116,39 +215,41 @@ class DownloaderEn(Downloader):
         return f'{self.url}&page={n + 1:d}'
 
     def _get_all_post_tags(self, raw_html_page: bytes) -> list:
-        base_json = json.loads(raw_html_page)
+        posts_base = self._load_posts(raw_html_page)
         posts: list[str] = []
-        for p in base_json['posts']:
+        for p in posts_base:
             post_tags_list: list[str] = []
             post_id = str(p['id'])
-            pfile = p['file'] or p['sample']['alternates'].get('original')
-            assert pfile
-            post_md5 = pfile['md5']
+            pfiles = p['files']
             try:
-                post_furl = (pfile['url'] if 'url' in pfile else
-                             str((next(filter(None, pfile['urls'])) or p['file']['url']) if 'urls' in pfile else None))
+                pfile = pfiles['original']
+            except KeyError:
+                pfile = pfiles['sample'] or pfiles['preview']
+            assert pfile
+            post_md5 = pfiles['meta']['md5']
+            try:
+                post_furl = (pfile['url'] if 'url' in pfile else (pfile['jpg'] or pfile['webp']))
                 assert post_furl
             except (StopIteration, AssertionError):
                 post_tags_list.append(TAG_BLACKLISTED_ALWAYS)
                 post_furl = f'{SITENAME}help/blacklist#default'
                 if __RUXX_DEBUG__:
                     post_tags_list.remove(TAG_BLACKLISTED_ALWAYS)
-                    post_ext_orig = p['file']['ext']
+                    post_ext_orig = pfiles['meta']['ext']
                     post_furl = f'{SITENAME.replace("//", "//static1.")}data/{post_md5[:2]}/{post_md5[2:4]}/{post_md5}.{post_ext_orig}'
-            post_surl = str(p['sample']['url'] or post_furl)
             post_fheight = str(pfile['height'])
             post_fwidth = str(pfile['width'])
-            [post_tags_list.extend(li) for li in p['tags'].values()]
+            post_tags_list.extend(p['tags'])
             post_tags = ' '.join(post_tags_list).replace('"', '\'')
             post_source = ' '.join(p['sources'])
-            post_score = str(p['score']['total'])
-            post_haschildren = str(p['relationships']['has_children']).lower()
+            post_score = str(p['stats']['score']['total'])
+            post_haschildren = 'true' if p['has']['children'] else 'false'
             post_parent_id = str(p['relationships']['parent_id'] or '')
             post_fdate = str(p['created_at'] or '2024-01-01T09:28:22.753-04:00')
-            post_comment_count = str(p['comment_count'] or 0)
+            post_comment_count = str(p['stats']['comment_count'] or 0)
             post_str = (
                 f'<post_id="{post_id}" height="{post_fheight}" width="{post_fwidth}" md5="{post_md5}" file_url="{post_furl}" '
-                f'sample_url="{post_surl}" created_at="{post_fdate}" score="{post_score}" has_children="{post_haschildren}" '
+                f'created_at="{post_fdate}" score="{post_score}" has_children="{post_haschildren}" '
                 f'parent_id="{post_parent_id}" comment_count="{post_comment_count}" source="{post_source}" tags="{post_tags}">'
             )
             posts.append(post_str)
@@ -183,7 +284,7 @@ class DownloaderEn(Downloader):
         raw_html_bytes = self.fetch_html(self._form_page_num_address(page), tries=tries, do_cache=True)
         if raw_html_bytes is None:
             thread_exit('ERROR: GetItemsQueSize: unable to retreive html', code=-444)
-        if (last_count := len(json.loads(raw_html_bytes.raw)['posts'])) >= self._get_items_per_page() and not self.get_max_id:
+        if (last_count := len(self._load_posts(raw_html_bytes.raw))) >= self._get_items_per_page() and not self.get_max_id:
             trace(f'[{self._get_module_abbr().upper()}] Looking for max page...')
             divider = 1
             direction = 1
@@ -196,7 +297,7 @@ class DownloaderEn(Downloader):
                     trace(f'page {page + 1:d}...')
                 if (raw_html_bytes := self.fetch_html(self._form_page_num_address(page), do_cache=True)) is None:
                     thread_exit(f'ERROR: GetItemsQueSize: unable to retreive html (page {page:d})', code=-445)
-                last_count = len(json.loads(raw_html_bytes.raw)['posts'])
+                last_count = len(self._load_posts(raw_html_bytes.raw))
                 divider *= 2
                 direction = -1 if last_count == 0 else 1
         return page * self._get_items_per_page() + last_count
@@ -407,6 +508,11 @@ class DownloaderEn(Downloader):
         if len(removed_messages) > 0:
             trace('\n'.join(removed_messages))
             trace(f'Filtered out {len(removed_messages):d} / {total_count_old:d} items!')
+
+    @staticmethod
+    def _load_posts(raw_bytes: bytes) -> list[PostEN]:
+        json_ = json.loads(raw_bytes)
+        return json_['posts'] if isinstance(json_, dict) else json_
 
 #
 #
